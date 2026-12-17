@@ -1,0 +1,90 @@
+Bootstrap: docker
+From: pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel
+
+# Build from the TRELLIS.2 repository root on a networked Linux host:
+# sudo singularity build trellis2_a100.sif trellis2_a100.def
+# On an allocated A100 node:
+# singularity exec --cleanenv --nv trellis2_a100.sif /opt/check-a100
+# singularity exec --cleanenv --nv --bind "$PWD:/work" --pwd /work \
+#   trellis2_a100.sif /opt/conda/bin/python -u example_image_time.py \
+#   --input data/wayback_001.png --output-dir results --name wayback_001
+# Model weights are downloaded on first use. Supply a populated HF_HOME
+# and authentication via SINGULARITYENV_* when required by the cluster.
+
+%files
+    o-voxel /opt/o-voxel
+    trellis2 /opt/trellis2
+
+%environment
+    export PATH=/opt/conda/bin:/usr/local/cuda/bin:$PATH
+    export CUDA_HOME=/usr/local/cuda
+    export PYTHONPATH=/opt
+    export SPARSE_CONV_BACKEND=flex_gemm
+    export PYTHONNOUSERSITE=1
+    export TORCH_CUDA_ARCH_LIST=8.0
+    export ATTN_BACKEND=xformers
+    export SPARSE_ATTN_BACKEND=xformers
+    export OPENCV_IO_ENABLE_OPENEXR=1
+
+%post
+    set -eu
+    export PATH=/opt/conda/bin:/usr/local/cuda/bin:$PATH
+    export CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST=8.0 BUILD_TARGET=cuda
+    export PYTHONNOUSERSITE=1
+    export MAX_JOBS=4 DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends git ca-certificates build-essential \
+        cmake pkg-config libeigen3-dev libgl1 libglib2.0-0 libegl1 libglvnd-dev ffmpeg
+    apt-get clean
+
+    # Keep the CUDA and torch ABI from the base image for all extensions.
+    printf 'torch==2.6.0\ntorchvision==0.21.0\ntriton==3.2.0\n' > /opt/constraints.txt
+    export PIP_CONSTRAINT=/opt/constraints.txt PIP_NO_CACHE_DIR=1
+    python -m pip install --no-deps --index-url https://download.pytorch.org/whl/cu124 xformers==0.0.29.post3
+    python -m pip install 'setuptools<81' wheel ninja packaging 'numpy<2' \
+        imageio imageio-ffmpeg tqdm easydict 'opencv-python-headless<4.12' \
+        trimesh transformers==4.57.3 tensorboard pandas lpips zstandard \
+        accelerate safetensors pillow kornia timm plyfile einops scipy scikit-image \
+        git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8
+
+    python -m pip install --no-build-isolation git+https://github.com/NVlabs/nvdiffrast.git@v0.4.0
+    python -m pip install --no-build-isolation git+https://github.com/JeffreyXiang/nvdiffrec.git@renderutils
+    python -m pip install --no-build-isolation git+https://github.com/JeffreyXiang/CuMesh.git
+    python -m pip install --no-build-isolation git+https://github.com/JeffreyXiang/FlexGEMM.git
+    # Fall back to system Eigen when the submodule is absent.
+    export CPLUS_INCLUDE_PATH=/usr/include/eigen3
+    python -m pip install --no-build-isolation --no-deps /opt/o-voxel
+
+    cat > /opt/check-a100 <<'PY'
+#!/opt/conda/bin/python
+import site
+import torch
+print("Torch:", torch.__version__, torch.__file__, "CUDA:", torch.version.cuda, flush=True)
+if site.ENABLE_USER_SITE or not torch.__file__.startswith("/opt/conda/"):
+    raise SystemExit("Unexpected Python environment")
+if not torch.cuda.is_available():
+    raise SystemExit("CUDA unavailable. Check the Slurm GPU allocation and --nv.")
+import xformers.ops as ops
+import cumesh, flex_gemm, o_voxel, nvdiffrast.torch, nvdiffrec_render.light
+from trellis2.pipelines import Trellis2ImageTo3DPipeline
+
+gpu = torch.cuda.get_device_properties(0)
+print(gpu.name, gpu.total_memory / 2**30, "GiB")
+if (gpu.major, gpu.minor) != (8, 0):
+    raise SystemExit("This build targets Ampere SM 8.0")
+if gpu.total_memory < 23 * 2**30:
+    print("Warning: TRELLIS.2 recommends a 24 GB or larger GPU")
+q = torch.randn(1, 128, 8, 64, device="cuda", dtype=torch.float16)
+out = ops.memory_efficient_attention(q, q, q)
+assert torch.isfinite(out).all()
+print("Extension imports and FP16 attention passed")
+PY
+    chmod 755 /opt/check-a100
+
+%runscript
+    exec /opt/conda/bin/python -s "$@"
+
+%test
+    export PYTHONNOUSERSITE=1
+    /opt/conda/bin/python -s -c 'import torch; print(torch.__file__, torch.__version__, torch.version.cuda); assert torch.version.cuda == "12.4"'
+    /opt/conda/bin/python -c 'import torch, torchvision, xformers; from transformers import DINOv3ViTModel; assert torch.__version__.startswith("2.6.")'
